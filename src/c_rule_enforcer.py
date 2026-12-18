@@ -1,9 +1,11 @@
+from __future__ import annotations
+
 import re
-from typing import Any, Generator
+from typing import Any, Generator, TYPE_CHECKING
 from dataclasses import dataclass
 
-import tree_sitter_c as tsc
-from tree_sitter import Language, Parser, Tree, Node
+if TYPE_CHECKING:
+    from tree_sitter import Node, Tree
 
 
 @dataclass
@@ -37,12 +39,15 @@ class Rules:
     limit_source_bytes: int | None
     # Must be at least size of `require_functions`
     limit_defined_functions: int | None
+    enforce_c_naming: bool | dict[str, str | None] | None = None
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]):
         def list_or_none(value: Any):
             return list(value) if value is not None else None
 
+        naming = d.get('enforce_c_naming')
+        resolve_naming_styles(naming)
         return cls(
             require_includes=list_or_none(d.get('require_includes', None)),
             allow_includes=list_or_none(d.get('allow_includes', None)),
@@ -51,6 +56,7 @@ class Rules:
             disallow_symbols=list_or_none(d.get('disallow_symbols', None)),
             limit_source_bytes=d.get('limit_source_bytes', None),
             limit_defined_functions=d.get('limit_defined_functions', None),
+            enforce_c_naming=naming.copy() if isinstance(naming, dict) else naming,
         )
 
 
@@ -70,12 +76,19 @@ def get_rule_violations_str(src: bytes, rules: Rules) -> str | None:
 
 
 def get_rule_violations(src: bytes, rules: Rules) -> Generator[str, None, None]:
+    import tree_sitter_c as tsc
+    from tree_sitter import Language, Parser
+
+    naming = resolve_naming_styles(rules.enforce_c_naming)
     C_LANGUAGE = Language(tsc.language())
     parser = Parser(C_LANGUAGE)
     tree = parser.parse(src)
 
     # TODO: Make into rule (temporary default behavior)
     yield from handle_disallow_dunders(tree, src)
+
+    if naming:
+        yield from handle_naming(tree, src, naming)
 
     if rules.require_functions:
         yield from handle_require_functions(tree, src, rules.require_functions)
@@ -109,6 +122,129 @@ def get_rule_violations(src: bytes, rules: Rules) -> Generator[str, None, None]:
 
 def get_unique_rule_violations(src: bytes, rules: Rules) -> set[str]:
     return {*get_rule_violations(src, rules)}
+
+
+NAMING_PATTERNS = {
+    'snake_case': re.compile(r'[a-z][a-z0-9]*(?:_[a-z0-9]+)*'),
+    'PascalCase': re.compile(r'[A-Z][A-Za-z0-9]*'),
+    'camelCase': re.compile(r'[a-z][A-Za-z0-9]*'),
+    'UPPER_SNAKE_CASE': re.compile(r'[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*'),
+}
+DEFAULT_NAMING_STYLES = {
+    'functions': 'snake_case',
+    'variables': 'snake_case',
+    'parameters': 'snake_case',
+    'struct_tags': 'snake_case',
+    'union_tags': 'snake_case',
+    'enum_tags': 'snake_case',
+    'typedefs': 'snake_case',
+    'members': 'snake_case',
+    'enumerators': 'UPPER_SNAKE_CASE',
+    'macros': 'UPPER_SNAKE_CASE',
+}
+DECLARATION_CATEGORIES = {
+    'function_definition': 'functions',
+    'declaration': 'variables',
+    'parameter_declaration': 'parameters',
+    'type_definition': 'typedefs',
+    'field_declaration': 'members',
+}
+TAG_CATEGORIES = {
+    'struct_specifier': 'struct_tags',
+    'union_specifier': 'union_tags',
+    'enum_specifier': 'enum_tags',
+}
+NAMED_CATEGORIES = {
+    'enumerator': 'enumerators',
+    'preproc_def': 'macros',
+    'preproc_function_def': 'macros',
+}
+NAMING_LABELS = {
+    'functions': 'function',
+    'variables': 'variable',
+    'parameters': 'parameter',
+    'struct_tags': 'struct tag',
+    'union_tags': 'union tag',
+    'enum_tags': 'enum tag',
+    'typedefs': 'typedef',
+    'members': 'member',
+    'enumerators': 'enumerator',
+    'macros': 'macro',
+}
+
+
+def resolve_naming_styles(value: object) -> dict[str, str]:
+    """Validate the naming option and return the enabled categories and styles."""
+    if value is None or value is False:
+        return {}
+    styles = DEFAULT_NAMING_STYLES.copy()
+    if value is True:
+        return styles
+    if not isinstance(value, dict):
+        raise ValueError('enforce_c_naming must be a boolean or a mapping of categories to styles')
+    for category, style in value.items():
+        if category not in styles:
+            raise ValueError(f'enforce_c_naming has unknown category {category!r}')
+        if style is None:
+            del styles[category]
+        elif isinstance(style, str) and style in NAMING_PATTERNS:
+            styles[category] = style
+        else:
+            choices = ', '.join(NAMING_PATTERNS)
+            raise ValueError(f'enforce_c_naming.{category} must be one of {choices}, or null')
+    return styles
+
+
+def declarator_name(node: Node) -> tuple[Node | None, bool]:
+    """Find the name and whether the operator nearest it declares a function."""
+    is_function = False
+    while node.type not in {'identifier', 'type_identifier', 'field_identifier'}:
+        inner = node.child_by_field_name('declarator')
+        if node.type in {'parenthesized_declarator', 'attributed_declarator'}:
+            if inner is None:
+                inner = next((child for child in node.named_children if not child.is_extra), None)
+        elif node.type != 'init_declarator':
+            # Parentheses, attributes and initializers do not change the declared type.
+            is_function = node.type == 'function_declarator'
+        if inner is None:
+            return None, False
+        node = inner
+    return node, is_function
+
+
+def naming_declarations(tree: Tree) -> Generator[tuple[str, Node], None, None]:
+    pending = [tree.root_node]
+    while pending:
+        node = pending.pop()
+        if category := DECLARATION_CATEGORIES.get(node.type):
+            for declarator in node.children_by_field_name('declarator'):
+                name, is_function = declarator_name(declarator)
+                if name is not None:
+                    yield 'functions' if category == 'variables' and is_function else category, name
+        elif category := TAG_CATEGORIES.get(node.type):
+            # A definition has a body. In this grammar a standalone forward declaration
+            # has its semicolon as a sibling; tag references inside other types do not.
+            sibling = node.next_sibling
+            while sibling is not None and sibling.is_extra:
+                sibling = sibling.next_sibling
+            if node.child_by_field_name('body') is not None or (sibling is not None and sibling.type == ';'):
+                if (name := node.child_by_field_name('name')) is not None:
+                    yield category, name
+        elif category := NAMED_CATEGORIES.get(node.type):
+            if (name := node.child_by_field_name('name')) is not None:
+                yield category, name
+        pending.extend(reversed(node.named_children))
+
+
+def handle_naming(tree: Tree, src: bytes, styles: dict[str, str]) -> Generator[str, None, None]:
+    for category, node in naming_declarations(tree):
+        if node.is_missing or category not in styles:
+            continue
+        name = src[node.start_byte:node.end_byte].decode('utf8')
+        style = styles[category]
+        if not NAMING_PATTERNS[style].fullmatch(name):
+            line = node.start_point.row + 1
+            yield f'C {NAMING_LABELS[category]} name `{name}` should use {style}. (line {line})'
 
 
 def handle_disallow(src: bytes, tree: Tree, disallowed: list[str],
